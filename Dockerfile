@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    RESCUE_VOLUME_DIR=/volume
+    RESCUE_VOLUME_DIR=/volume \
+    RESCUE_CATALOG_DIR=/catalog
 
 WORKDIR /app
 
@@ -15,11 +16,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY demo ./demo
-RUN chmod +x /app/demo/run_demo.sh
+RUN chmod +x /app/demo/run_demo.sh /app/demo/run_catalog_demo.sh
 
 RUN useradd --create-home --uid 10001 rescue \
- && mkdir -p /volume /work \
- && chown -R rescue:rescue /volume /work
+ && mkdir -p /volume /catalog /work \
+ && chown -R rescue:rescue /volume /catalog /work
 # Default to the unprivileged user; docker-compose.yml overrides to root so the
 # named volumes (which mount root-owned) stay writable without a pre-chown.
 USER rescue

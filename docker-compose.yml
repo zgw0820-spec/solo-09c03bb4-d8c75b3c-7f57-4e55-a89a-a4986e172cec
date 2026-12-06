@@ -9,8 +9,10 @@ services:
       - "8000:8000"
     environment:
       RESCUE_VOLUME_DIR: /volume
+      RESCUE_CATALOG_DIR: /catalog
     volumes:
       - preserve-volume:/volume
+      - disk-catalog:/catalog
       - rescue-work:/work
     healthcheck:
       test:
@@ -39,6 +41,22 @@ services:
       - rescue-work:/work
     entrypoint: ["/app/demo/run_demo.sh"]
 
+  catalog-demo:
+    build: .
+    image: waveform-rescue:local
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    user: "0:0"
+    environment:
+      API: http://api:8000
+      WORK: /work/catalog-demo
+    volumes:
+      - rescue-work:/work
+    entrypoint: ["/app/demo/run_catalog_demo.sh"]
+
 volumes:
   preserve-volume:
+  disk-catalog:
   rescue-work:

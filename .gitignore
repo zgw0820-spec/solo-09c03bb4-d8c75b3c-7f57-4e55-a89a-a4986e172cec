@@ -4,3 +4,4 @@ __pycache__/
 preserve-volume/
 *.bin
 *.moved-*
+rescue-catalog/

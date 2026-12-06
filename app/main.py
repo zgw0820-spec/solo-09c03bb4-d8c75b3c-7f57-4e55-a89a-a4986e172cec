@@ -6,8 +6,20 @@ import os
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from .catalog import (
+    CATALOG_DIR_ENV,
+    DEFAULT_CATALOG_DIR,
+    CatalogError,
+    CatalogStore,
+    CatalogVersionConflict,
+    DiskAlreadyRegistered,
+    DiskNotFound,
+    DiskUnreadable,
+    PermitCorrupt,
+    evaluate_lookup,
+)
 from .volume import (
     DEFAULT_VOLUME_DIR,
     VOLUME_DIR_ENV,
@@ -19,10 +31,12 @@ from .volume import (
 
 app = FastAPI(
     title="Waveform Rescue API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Preserve the retired disk's post-disconnect records on a quota-limited "
-        "volume, verify them by read-back, and issue a retirement permit."
+        "volume, verify them by read-back, issue a retirement permit, and "
+        "catalogue shelved preservation disks so one disk can satisfy a "
+        "multi-slot replay."
     ),
 )
 
@@ -31,9 +45,17 @@ def volume_root() -> str:
     return os.environ.get(VOLUME_DIR_ENV, DEFAULT_VOLUME_DIR)
 
 
+def catalog_root() -> str:
+    return os.environ.get(CATALOG_DIR_ENV, DEFAULT_CATALOG_DIR)
+
+
 def store() -> VolumeStore:
     # Stateless construction; all state lives on the volume.
     return VolumeStore(volume_root())
+
+
+def catalog() -> CatalogStore:
+    return CatalogStore(catalog_root())
 
 
 class CreateJobRequest(BaseModel):
@@ -67,9 +89,84 @@ class PreserveResponse(BaseModel):
     complete: bool
 
 
+# -- catalogue models -----------------------------------------------------
+
+
+class RegisterDiskRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=128)
+    mount_path: str = Field(min_length=1)
+
+
+class RescanDiskRequest(BaseModel):
+    version: int = Field(ge=1, description="catalogue version observed by the archivist")
+
+
+class RequiredSlot(BaseModel):
+    index: int = Field(ge=0)
+    sha256: str = Field(
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="expected SHA-256 of the 4 KiB record at this slot",
+    )
+
+
+class ReplayLookupRequest(BaseModel):
+    task_id: str = Field(min_length=1, max_length=128)
+    slots: List[RequiredSlot] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_indexes(self) -> "ReplayLookupRequest":
+        indexes = [slot.index for slot in self.slots]
+        if len(set(indexes)) != len(indexes):
+            raise ValueError("slot indexes must be unique")
+        return self
+
+
+class DiskRef(BaseModel):
+    label: str
+    version: int
+
+
+class CataloguedSlot(BaseModel):
+    index: int
+    sha256: str
+
+
+class TaskCatalogue(BaseModel):
+    task_id: str
+    permit_id: Optional[str] = None
+    verified_at_utc: Optional[str] = None
+    slots: List[CataloguedSlot]
+
+
+class DiskCatalogueResponse(BaseModel):
+    label: str
+    version: int
+    mount_path: str
+    registered_at_utc: str
+    updated_at_utc: str
+    tasks: List[TaskCatalogue]
+
+
+class SlotCandidates(BaseModel):
+    index: int
+    sha256: str
+    candidates: List[DiskRef]
+    missing: bool
+    mismatched_disks: List[DiskRef]
+
+
+class ReplayLookupResponse(BaseModel):
+    task_id: str
+    complete: bool
+    complete_disks: List[DiskRef]
+    per_slot: List[SlotCandidates]
+    missing_slots: List[int]
+    checked_disks: List[DiskRef]
+
+
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "volume": volume_root()}
+    return {"status": "ok", "volume": volume_root(), "catalog": catalog_root()}
 
 
 @app.post("/jobs", response_model=JobSummary, status_code=201)
@@ -180,6 +277,108 @@ def move_sources(job_id: str) -> dict:
     except JobNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"job_id": job_id, "moved": moved}
+
+
+# -- archive-cabinet disk catalogue --------------------------------------
+
+
+def _disk_response(record) -> DiskCatalogueResponse:
+    return DiskCatalogueResponse(
+        label=record.label,
+        version=record.version,
+        mount_path=record.mount_path,
+        registered_at_utc=record.registered_at_utc,
+        updated_at_utc=record.updated_at_utc,
+        tasks=[
+            TaskCatalogue(
+                task_id=task.task_id,
+                permit_id=task.permit_id,
+                verified_at_utc=task.verified_at_utc,
+                slots=[
+                    CataloguedSlot(index=index, sha256=digest)
+                    for index, digest in sorted(task.slots.items())
+                ],
+            )
+            for task in sorted(record.tasks.values(), key=lambda item: item.task_id)
+        ],
+    )
+
+
+@app.post("/catalog/disks", response_model=DiskCatalogueResponse, status_code=201)
+def register_disk(request: RegisterDiskRequest) -> DiskCatalogueResponse:
+    try:
+        record = catalog().register(request.label, request.mount_path)
+    except DiskAlreadyRegistered as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DiskUnreadable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PermitCorrupt as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CatalogError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _disk_response(record)
+
+
+@app.get("/catalog/disks", response_model=List[DiskCatalogueResponse])
+def list_disks() -> List[DiskCatalogueResponse]:
+    try:
+        records = catalog().list_disks()
+    except CatalogError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return [_disk_response(record) for record in records]
+
+
+@app.get("/catalog/disks/{label}", response_model=DiskCatalogueResponse)
+def get_disk(label: str) -> DiskCatalogueResponse:
+    try:
+        record = catalog().get(label)
+    except DiskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except CatalogError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _disk_response(record)
+
+
+@app.post("/catalog/disks/{label}/rescan", response_model=DiskCatalogueResponse)
+def rescan_disk(label: str, request: RescanDiskRequest) -> DiskCatalogueResponse:
+    try:
+        record = catalog().rescan(label, request.version)
+    except DiskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except CatalogVersionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "version_conflict",
+                "message": str(exc),
+                "current_version": exc.current_version,
+                "current_catalogue": _disk_response(
+                    catalog().get(label)
+                ).model_dump(),
+            },
+        ) from exc
+    except DiskUnreadable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PermitCorrupt as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CatalogError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _disk_response(record)
+
+
+@app.post("/catalog/lookup", response_model=ReplayLookupResponse)
+def lookup(request: ReplayLookupRequest) -> ReplayLookupResponse:
+    """Find, from one catalogue snapshot, disks that can fetch all slots."""
+    try:
+        records = catalog().snapshot()
+    except CatalogError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    result = evaluate_lookup(
+        records,
+        request.task_id,
+        [(slot.index, slot.sha256.lower()) for slot in request.slots],
+    )
+    return ReplayLookupResponse(**result)
 
 
 def _summary(job_id: str, missing_status: int = 404) -> JobSummary:
