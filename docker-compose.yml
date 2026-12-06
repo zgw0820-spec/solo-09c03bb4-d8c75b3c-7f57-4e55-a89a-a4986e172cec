@@ -1,0 +1,44 @@
+services:
+  api:
+    build: .
+    image: waveform-rescue:local
+    # Named volumes mount root-owned; run as root so the service can write
+    # them.  Pre-chown the volume if you prefer the image's non-root user.
+    user: "0:0"
+    ports:
+      - "8000:8000"
+    environment:
+      RESCUE_VOLUME_DIR: /volume
+    volumes:
+      - preserve-volume:/volume
+      - rescue-work:/work
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  demo:
+    build: .
+    image: waveform-rescue:local
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    user: "0:0"
+    environment:
+      API: http://api:8000
+      WORK: /work/demo
+    volumes:
+      - rescue-work:/work
+    entrypoint: ["/app/demo/run_demo.sh"]
+
+volumes:
+  preserve-volume:
+  rescue-work:
